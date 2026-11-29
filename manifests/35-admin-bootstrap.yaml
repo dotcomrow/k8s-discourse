@@ -43,6 +43,8 @@ data:
       User.human_users.find_each { |user| SuncoastDiscourseAdminSync.reconcile(user) }
     end
 
+    Tag.find_or_create_by!(name: "preview")
+
     api_key = ApiKey.find_or_initialize_by(description: "Suncoast Kafka integration")
     api_key.user = admin
     api_key.created_by = admin
@@ -52,7 +54,7 @@ data:
     api_key.revoked_at = nil
     api_key.save!
 
-    puts "Discourse administrators, OIDC admin group, and Kafka integration API key are reconciled"
+    puts "Discourse administrators, OIDC admin group, preview tag, and Kafka integration API key are reconciled"
 ---
 apiVersion: batch/v1
 kind: Job

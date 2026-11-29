@@ -62,6 +62,7 @@ abort "Discourse OIDC must use the internal Keycloak realm" unless rendered.incl
 abort "Discourse OIDC must use public-client PKCE" unless rendered.include?('DISCOURSE_OPENID_CONNECT_USE_PKCE')
 abort "Discourse OIDC membership claim is missing" unless rendered.include?('DISCOURSE_OPENID_CONNECT_GROUPS_CLAIM, value: suncoast_roles')
 abort "Discourse administrator group reconciliation is missing" unless rendered.include?('oidc_admin_group_name = "k8s_discourse_admins"')
+abort "Discourse preview tag reconciliation is missing" unless rendered.include?('Tag.find_or_create_by!(name: "preview")')
 
 image_config = File.read(File.join(ROOT, "containers", "discourse.yml"))
 abort "Discourse image baseline must force HTTPS" unless image_config.include?('DISCOURSE_FORCE_HTTPS: "true"')
