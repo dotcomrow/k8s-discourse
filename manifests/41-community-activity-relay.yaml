@@ -1,0 +1,191 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: discourse-community-activity-relay
+  namespace: discourse
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+data:
+  relay.py: |
+    import json
+    import os
+    import time
+    from pathlib import Path
+
+    import psycopg
+    from kafka import KafkaProducer
+
+    TOPIC = "discourse.community.post-created.v1"
+    HEARTBEAT = Path("/tmp/community-relay-heartbeat")
+    SELECT_PENDING = """
+      SELECT o.post_id, o.topic_id, o.post_number,
+        CASE
+          WHEN t.deleted_at IS NOT NULL OR t.visible IS DISTINCT FROM true OR p.hidden IS DISTINCT FROM false
+            OR p.deleted_at IS NOT NULL THEN 'unclassified'
+          WHEN 'preview' = ANY(scope.names) AND NOT 'production' = ANY(scope.names) THEN 'preview'
+          WHEN 'production' = ANY(scope.names) AND NOT 'preview' = ANY(scope.names) THEN 'production'
+          ELSE 'unclassified'
+        END AS release_channel
+      FROM suncoast_community_post_outbox o
+      LEFT JOIN topics t ON t.id = o.topic_id
+      LEFT JOIN posts p ON p.id = o.post_id
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(array_agg(tags.name), ARRAY[]::varchar[]) AS names
+        FROM topic_tags JOIN tags ON tags.id = topic_tags.tag_id
+        WHERE topic_tags.topic_id = o.topic_id AND tags.name IN ('preview', 'production')
+      ) scope
+      WHERE o.published_at IS NULL
+      ORDER BY o.post_id
+      LIMIT 1
+      FOR UPDATE OF o SKIP LOCKED
+    """
+
+    def deliver_one(connection, producer):
+      with connection.transaction():
+        row = connection.execute(SELECT_PENDING).fetchone()
+        if row is None:
+          return False
+        post_id, topic_id, post_number, release_channel = row
+        event = {
+          "schema_version": 1,
+          "post_id": str(post_id),
+          "topic_id": str(topic_id),
+          "post_number": str(post_number),
+          "release_channel": release_channel,
+        }
+        producer.send(
+          TOPIC,
+          key=str(topic_id).encode("ascii"),
+          value=json.dumps(event, separators=(",", ":")).encode("utf-8"),
+        ).get(timeout=20)
+        connection.execute(
+          "UPDATE suncoast_community_post_outbox SET published_at = now() WHERE post_id = %s",
+          (post_id,),
+        )
+      return True
+
+    def main():
+      while True:
+        try:
+          with psycopg.connect(
+            host="127.0.0.1", port=15432, dbname="discourse", user="discourse",
+            password=os.environ["DISCOURSE_DB_PASSWORD"], connect_timeout=5,
+            options="-c statement_timeout=5000",
+          ) as connection:
+            producer = KafkaProducer(
+              bootstrap_servers=os.environ["KAFKA_BOOTSTRAP_SERVERS"].split(","),
+              security_protocol="SASL_PLAINTEXT",
+              sasl_mechanism="SCRAM-SHA-256",
+              sasl_plain_username=os.environ["KAFKA_SASL_USERNAME"],
+              sasl_plain_password=os.environ["KAFKA_SASL_PASSWORD"],
+              acks="all", max_block_ms=10000, request_timeout_ms=15000,
+            )
+            try:
+              while True:
+                more = deliver_one(connection, producer)
+                HEARTBEAT.touch()
+                if not more:
+                  time.sleep(2)
+            finally:
+              producer.close(timeout=1)
+        except Exception as error:
+          print(f"Community activity delivery waiting to retry ({type(error).__name__})", flush=True)
+          time.sleep(5)
+
+    if __name__ == "__main__":
+      main()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: discourse-community-activity-relay
+  namespace: discourse
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: discourse-community-activity-relay
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: discourse-community-activity-relay
+      annotations:
+        linkerd.io/inject: "disabled"
+    spec:
+      serviceAccountName: discourse-async-worker
+      automountServiceAccountToken: false
+      initContainers:
+        - name: database-tunnel
+          image: alpine:3.22
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          command: ["/bin/sh", "/opt/tunnel/start.sh"]
+          env:
+            - name: DB_TUNNEL_HOST
+              valueFrom:
+                secretKeyRef: { name: discourse-db-tunnel, key: DB_TUNNEL_HOST }
+            - name: DB_TUNNEL_PRIVATE_KEY_B64
+              valueFrom:
+                secretKeyRef: { name: discourse-db-tunnel, key: DB_TUNNEL_PRIVATE_KEY_B64 }
+          startupProbe:
+            exec:
+              command: ["/bin/sh", "-c", "nc -z 127.0.0.1 15432"]
+            periodSeconds: 2
+            failureThreshold: 60
+          volumeMounts:
+            - name: tunnel
+              mountPath: /opt/tunnel
+              readOnly: true
+      containers:
+        - name: relay
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -eu
+              pip install --user --no-cache-dir --disable-pip-version-check \
+                "kafka-python>=2.3.0,<3.0.0" "psycopg[binary]>=3.2,<4.0"
+              exec python /opt/relay/relay.py
+          env:
+            - { name: PYTHONUNBUFFERED, value: "1" }
+            - { name: HOME, value: "/tmp" }
+            - { name: PYTHONUSERBASE, value: "/tmp/python" }
+            - { name: KAFKA_BOOTSTRAP_SERVERS, value: "kafka.kafka.svc.internal.lan:9092" }
+            - name: DISCOURSE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: discourse-runtime, key: DISCOURSE_DB_PASSWORD }
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef: { name: discourse-runtime, key: KAFKA_SASL_USERNAME }
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: discourse-runtime, key: KAFKA_SASL_PASSWORD }
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-ec", "test -f /tmp/community-relay-heartbeat && test $(( $(date +%s) - $(stat -c %Y /tmp/community-relay-heartbeat) )) -lt 60"]
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: relay
+              mountPath: /opt/relay
+              readOnly: true
+      volumes:
+        - name: relay
+          configMap:
+            name: discourse-community-activity-relay
+        - name: tunnel
+          configMap:
+            name: discourse-db-tunnel
+            defaultMode: 0555

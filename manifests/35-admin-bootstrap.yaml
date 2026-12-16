@@ -55,6 +55,50 @@ data:
     api_key.save!
 
     puts "Discourse administrators, OIDC admin group, preview tag, and Kafka integration API key are reconciled"
+    ActiveRecord::Base.transaction do
+      connection = ActiveRecord::Base.connection
+      connection.execute("SET LOCAL lock_timeout = '5s'")
+      connection.execute(File.read("/opt/bootstrap/community-outbox.sql"))
+    end
+    puts "Discourse Community activity outbox is reconciled"
+
+  community-outbox.sql: |
+    CREATE TABLE IF NOT EXISTS suncoast_community_post_outbox (
+      post_id integer PRIMARY KEY,
+      topic_id integer NOT NULL,
+      post_number integer NOT NULL,
+      queued_at timestamptz NOT NULL DEFAULT now(),
+      published_at timestamptz
+    );
+
+    CREATE INDEX IF NOT EXISTS suncoast_community_post_outbox_pending
+      ON suncoast_community_post_outbox (post_id) WHERE published_at IS NULL;
+
+    CREATE OR REPLACE FUNCTION suncoast_enqueue_community_post() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.post_type = 1 AND NEW.user_id > 0 AND NEW.deleted_at IS NULL AND EXISTS (
+        SELECT 1 FROM topics WHERE id = NEW.topic_id AND archetype = 'regular'
+      ) THEN
+        INSERT INTO suncoast_community_post_outbox (post_id, topic_id, post_number)
+        VALUES (NEW.id, NEW.topic_id, NEW.post_number) ON CONFLICT (post_id) DO NOTHING;
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgrelid = 'posts'::regclass AND tgname = 'suncoast_capture_community_post'
+      ) THEN
+        CREATE TRIGGER suncoast_capture_community_post AFTER INSERT ON posts
+          FOR EACH ROW EXECUTE FUNCTION suncoast_enqueue_community_post();
+      END IF;
+    END;
+    $$;
+
 ---
 apiVersion: batch/v1
 kind: Job
