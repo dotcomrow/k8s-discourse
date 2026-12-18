@@ -20,6 +20,7 @@ data:
     SELECT_PENDING = """
       SELECT o.post_id, o.topic_id, o.post_number,
         CASE
+          WHEN t.category_id = 3 THEN 'unclassified'
           WHEN t.deleted_at IS NOT NULL OR t.visible IS DISTINCT FROM true OR p.hidden IS DISTINCT FROM false
             OR p.deleted_at IS NOT NULL THEN 'unclassified'
           WHEN 'preview' = ANY(scope.names) AND NOT 'production' = ANY(scope.names) THEN 'preview'

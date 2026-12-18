@@ -7,14 +7,16 @@ metadata:
     argocd.argoproj.io/sync-wave: "3"
 data:
   worker.py: |
+    import hashlib
     import json
+    import re
     import os
     import signal
     import socket
     import time
     import traceback
     from datetime import datetime, timezone
-    from urllib.parse import quote
+    from urllib.parse import quote, urlsplit
 
     import redis
     import requests
@@ -25,6 +27,13 @@ data:
     RESPONSE_TOPIC = "graphql.async.responses.v1"
     CONSUMER_GROUP = "graphql-operation-discourse-v1"
     HANDLER = "discourse"
+    STAFF_CATEGORY_ID = 3
+    FEEDBACK_TOPICS = {f"signal.{channel}.feedback.requests.v1": channel for channel in ("preview", "production")}
+    FEEDBACK_KINDS = {
+      "feedback": "Feedback", "feature-request": "Feature request", "bug-report": "Bug report",
+      "complaint": "Complaint", "other": "Other",
+    }
+    UUID_V4 = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
     WORKER_ID = socket.gethostname()
     DISCOURSE_URL = os.environ.get("DISCOURSE_URL", "http://discourse.discourse.svc.cluster.local").rstrip("/")
     API_KEY = os.environ["DISCOURSE_INTEGRATION_API_KEY"]
@@ -80,7 +89,7 @@ data:
         offset = OffsetAndMetadata(record.offset + 1, "")
       consumer.commit({partition: offset})
 
-    def discourse_request(method, path, payload=None, params=None):
+    def discourse_request(method, path, payload=None, params=None, allow_not_found=False):
       response = requests.request(
         method,
         f"{DISCOURSE_URL}{path}",
@@ -88,7 +97,15 @@ data:
         json=payload,
         params=params,
         timeout=(5, 30),
+        allow_redirects=not allow_not_found,
       )
+      if allow_not_found and response.is_redirect:
+        target = urlsplit(response.headers["Location"]).path
+        if not re.fullmatch(r"/t/(?:[^/]+/)?[1-9][0-9]*(?:\.json)?", target):
+          raise RuntimeError("Discourse returned an invalid topic redirect")
+        return discourse_request("GET", target if target.endswith(".json") else f"{target}.json")
+      if allow_not_found and response.status_code == 404:
+        return None
       if response.status_code >= 400:
         body = response.text[:1000]
         raise RuntimeError(f"Discourse API returned HTTP {response.status_code}: {body}")
@@ -99,10 +116,14 @@ data:
     def execute(operation, payload):
       if operation == "categories.list":
         result = discourse_request("GET", "/categories.json")
-        return {"categories": result.get("category_list", {}).get("categories", [])}
+        categories = result.get("category_list", {}).get("categories", [])
+        return {"categories": [category for category in categories if category.get("id") != STAFF_CATEGORY_ID]}
       if operation == "topics.list":
         result = discourse_request("GET", "/latest.json", params={"page": payload.get("page", 0)})
-        return {"topic_list": result.get("topic_list", {})}
+        topic_list = result.get("topic_list", {})
+        if "topics" in topic_list:
+          topic_list["topics"] = [topic for topic in topic_list["topics"] if topic.get("category_id") != STAFF_CATEGORY_ID]
+        return {"topic_list": topic_list}
       if operation == "topics.create":
         required = ("title", "raw")
         missing = [key for key in required if not str(payload.get(key) or "").strip()]
@@ -110,18 +131,121 @@ data:
           raise ValueError(f"missing required payload fields: {','.join(missing)}")
         body = {"title": payload["title"], "raw": payload["raw"]}
         if payload.get("category") is not None:
+          if int(payload["category"]) == STAFF_CATEGORY_ID:
+            raise ValueError("Discourse category is unavailable")
           body["category"] = payload["category"]
         return discourse_request("POST", "/posts.json", payload=body)
       if operation == "posts.create":
         if not payload.get("topic_id") or not str(payload.get("raw") or "").strip():
           raise ValueError("topic_id and raw are required")
-        return discourse_request("POST", "/posts.json", payload={"topic_id": payload["topic_id"], "raw": payload["raw"]})
+        target_id = int(payload["topic_id"])
+        topic = discourse_request("GET", f"/t/{target_id}.json")
+        if topic.get("category_id") == STAFF_CATEGORY_ID:
+          raise ValueError("Discourse topic is unavailable")
+        return discourse_request("POST", "/posts.json", payload={"topic_id": target_id, "raw": payload["raw"]})
       if operation == "users.lookup":
         username = str(payload.get("username") or "").strip()
         if not username:
           raise ValueError("username is required")
         return discourse_request("GET", f"/u/{quote(username, safe='')}.json")
       raise ValueError(f"unsupported operation: {operation}")
+
+    def feedback_envelope(envelope, channel):
+      request_id = envelope.get("request_id", "")
+      client_id = envelope.get("client_id", "")
+      route = envelope.get("route")
+      metadata = envelope.get("metadata")
+      options = envelope.get("options")
+      reply_topic = f"signal.{channel}.feedback.responses.v1"
+      if (
+        envelope.get("spec_version") != "async.request.v1"
+        or not isinstance(request_id, str) or not UUID_V4.fullmatch(request_id)
+        or not isinstance(client_id, str) or not re.fullmatch(r"google:[A-Za-z0-9_-]{1,128}", client_id)
+        or route != {"handler": f"signal-{channel}-feedback", "operation": "submit"}
+        or not isinstance(metadata, dict)
+        or metadata.get("operation_type") != f"signal.{channel}.feedback.submit"
+        or metadata.get("operation_version") != "1.0.0"
+        or not isinstance(options, dict) or options.get("reply_topic") != reply_topic
+      ):
+        raise ValueError("invalid feedback envelope")
+      return request_id, client_id, reply_topic, options, metadata
+
+    def create_feedback(channel, client_id, payload):
+      if not isinstance(payload, dict) or set(payload) != {"submissionId", "kind", "subject", "message"}:
+        raise ValueError("invalid feedback fields")
+      submission_id, kind, subject, message = (payload[key] for key in ("submissionId", "kind", "subject", "message"))
+      if (
+        not all(isinstance(value, str) for value in (submission_id, kind, subject, message))
+        or not UUID_V4.fullmatch(submission_id) or kind not in FEEDBACK_KINDS
+        or not 5 <= len(subject.strip()) <= 100 or re.search(r"[\r\n]", subject)
+        or not 20 <= len(message.strip()) <= 5000
+      ):
+        raise ValueError("invalid feedback fields")
+
+      category = discourse_request("GET", f"/c/{STAFF_CATEGORY_ID}/show.json")["category"]
+      groups = {group.get("group_name") for group in category.get("group_permissions", [])}
+      if category.get("slug") != "staff" or category.get("read_restricted") is not True or groups != {"staff"}:
+        raise RuntimeError("Discourse Staff category could not be verified")
+
+      digest = hashlib.sha256(f"{channel}:{client_id}:{submission_id}".encode()).hexdigest()
+      lookup = f"/t/external_id/signal-feedback-{digest}.json"
+      topic = discourse_request("GET", lookup, allow_not_found=True)
+      if topic is None:
+        try:
+          created = discourse_request("POST", "/posts.json", payload={
+            "title": f"{FEEDBACK_KINDS[kind]}: {subject.strip()} [{digest[:8]}]",
+            "raw": message.strip(),
+            "category": STAFF_CATEGORY_ID,
+            "external_id": f"signal-feedback-{digest}",
+            "tags": ["signal", channel],
+          })
+        except (requests.RequestException, RuntimeError):
+          # The topic may have been written before the response was lost.
+          topic = discourse_request("GET", lookup, allow_not_found=True)
+          if topic is None:
+            raise
+        else:
+          topic_id = created.get("topic_id")
+          if type(topic_id) is not int or topic_id <= 0:
+            raise RuntimeError("Discourse returned an invalid feedback reference")
+          topic = discourse_request("GET", f"/t/{topic_id}.json")
+
+      tags = {tag if isinstance(tag, str) else tag.get("name") for tag in topic.get("tags", [])}
+      topic_id = topic.get("id")
+      if (
+        type(topic_id) is not int or topic_id <= 0
+        or topic.get("category_id") != STAFF_CATEGORY_ID or "signal" not in tags
+        or tags.intersection({"preview", "production"}) != {channel}
+      ):
+        raise RuntimeError("Discourse feedback category or tags did not match")
+      return {"reference": str(topic_id)}
+
+    def handle_feedback(consumer, producer, record):
+      channel = FEEDBACK_TOPICS[record.topic]
+      try:
+        envelope = json.loads(record.value)
+        request_id, client_id, reply_topic, options, metadata = feedback_envelope(envelope, channel)
+      except (ValueError, AttributeError, TypeError):
+        log(f"Skipped invalid Signal feedback envelope for {channel}")
+        commit(consumer, record)
+        return
+
+      try:
+        expires_at = datetime.fromisoformat(options["expires_at"])
+        if expires_at <= datetime.now(timezone.utc):
+          raise TimeoutError("Feedback request expired")
+        result = create_feedback(channel, client_id, envelope.get("payload"))
+      except (ValueError, RuntimeError, TimeoutError, TypeError, KeyError, requests.RequestException) as exc:
+        # Kafka receipts and service logs must not include the feedback text.
+        log(f"Signal {channel} feedback could not be confirmed ({type(exc).__name__})")
+        message = ("Enter a subject of 5–100 characters and a message of 20–5,000 characters."
+                   if isinstance(exc, ValueError) and str(exc) == "invalid feedback fields"
+                   else "Signal could not confirm delivery. You can retry this submission.")
+        publish(producer, reply_topic, request_id, client_id, "failed", metadata,
+                error_payload={"code": "SIGNAL_FEEDBACK_FAILED", "message": message, "retryable": False})
+      else:
+        publish(producer, reply_topic, request_id, client_id, "succeeded", metadata, response_payload=result)
+      commit(consumer, record)
 
     def main():
       signal.signal(signal.SIGTERM, stop)
@@ -134,6 +258,14 @@ data:
         auto_offset_reset="latest",
         consumer_timeout_ms=1000,
         max_poll_records=10,
+        **common,
+      )
+      feedback_consumer = KafkaConsumer(
+        *FEEDBACK_TOPICS,
+        group_id="graphql-operation-discourse-feedback-v1",
+        enable_auto_commit=False,
+        auto_offset_reset="earliest",
+        max_poll_records=1,
         **common,
       )
       producer = KafkaProducer(acks="all", retries=10, **common)
@@ -151,6 +283,9 @@ data:
       try:
         while RUNNING:
           heartbeat()
+          for records in feedback_consumer.poll(timeout_ms=100, max_records=1).values():
+            for record in records:
+              handle_feedback(feedback_consumer, producer, record)
           batches = consumer.poll(timeout_ms=1000, max_records=10)
           for records in batches.values():
             for record in records:
@@ -212,6 +347,7 @@ data:
         producer.flush(timeout=10)
         producer.close(timeout=10)
         consumer.close()
+        feedback_consumer.close()
         cache.close()
 
     if __name__ == "__main__":
@@ -251,7 +387,7 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
-              set -euo pipefail
+              set -eu
               pip install --user --no-cache-dir --disable-pip-version-check \
                 "kafka-python>=2.3.0,<3.0.0" \
                 "redis>=5.2.0,<6.0.0" \
