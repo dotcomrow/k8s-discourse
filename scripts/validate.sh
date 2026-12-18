@@ -5,6 +5,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 ruby scripts/validate.rb
+ruby -ryaml -e 'print YAML.load_stream(File.read(ARGV.fetch(0))).first.fetch("data").fetch("worker.py")' \
+  manifests/40-async-worker.yaml | python3 scripts/test-feedback.py
 
 find manifests -type f -name '*.yaml' -print0 | while IFS= read -r -d '' file; do
   while IFS= read -r script; do

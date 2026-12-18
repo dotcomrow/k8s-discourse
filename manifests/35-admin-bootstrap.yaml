@@ -44,6 +44,7 @@ data:
     end
 
     Tag.find_or_create_by!(name: "preview")
+    Tag.find_or_create_by!(name: "signal")
 
     api_key = ApiKey.find_or_initialize_by(description: "Suncoast Kafka integration")
     api_key.user = admin

@@ -188,7 +188,9 @@ data:
         raise RuntimeError("Discourse Staff category could not be verified")
 
       digest = hashlib.sha256(f"{channel}:{client_id}:{submission_id}".encode()).hexdigest()
-      lookup = f"/t/external_id/signal-feedback-{digest}.json"
+      # Discourse accepts external IDs of at most 50 characters.
+      external_id = f"signal-feedback-{digest[:32]}"
+      lookup = f"/t/external_id/{external_id}.json"
       topic = discourse_request("GET", lookup, allow_not_found=True)
       if topic is None:
         try:
@@ -196,7 +198,7 @@ data:
             "title": f"{FEEDBACK_KINDS[kind]}: {subject.strip()} [{digest[:8]}]",
             "raw": message.strip(),
             "category": STAFF_CATEGORY_ID,
-            "external_id": f"signal-feedback-{digest}",
+            "external_id": external_id,
             "tags": ["signal", channel],
           })
         except (requests.RequestException, RuntimeError):
