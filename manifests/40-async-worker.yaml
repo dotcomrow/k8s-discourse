@@ -33,6 +33,7 @@ data:
                              for channel in ("preview", "production")}
     FEEDBACK_TOPIC_ID = re.compile(r"[1-9][0-9]{0,11}")
     FEEDBACK_OWNER = re.compile(r"google:[A-Za-z0-9_-]{1,128}")
+    FEEDBACK_STAFF = re.compile(r"(?:google:[A-Za-z0-9_-]{1,128}|github:[0-9]{1,128})")
     FEEDBACK_KINDS = {
       "feedback": "Feedback", "feature-request": "Feature request", "bug-report": "Bug report",
       "complaint": "Complaint", "other": "Other",
@@ -290,7 +291,7 @@ data:
         request_id, client_id = envelope["request_id"], envelope["client_id"]
         options, metadata = envelope["options"], envelope["metadata"]
         if (envelope["spec_version"] != "async.request.v1"
-            or not UUID_V4.fullmatch(request_id) or not FEEDBACK_OWNER.fullmatch(client_id)
+            or not UUID_V4.fullmatch(request_id) or not FEEDBACK_STAFF.fullmatch(client_id)
             or envelope["route"] != {"handler": f"signal-{channel}-feedback-staff", "operation": "reply"}
             or options["reply_topic"] != reply_topic
             or metadata["operation_type"] != f"signal.{channel}.feedback.staff.reply"

@@ -2,8 +2,10 @@
 
 import ast
 import hashlib
+import json
 import re
 import sys
+from types import SimpleNamespace
 
 worker = ast.parse(sys.stdin.read())
 names = {"STAFF_CATEGORY_ID", "FEEDBACK_KINDS", "UUID_V4"}
@@ -90,3 +92,39 @@ except ValueError:
 else:
     raise AssertionError("Production cannot route to a preview feedback thread")
 print("Signal staff replies are scoped to the originating environment and safe to replay")
+
+staff_nodes = [
+    node for node in worker.body if (
+        isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in {"FEEDBACK_STAFF", "FEEDBACK_STAFF_TOPICS"}
+            for target in node.targets
+        )
+        or isinstance(node, ast.FunctionDef) and node.name == "handle_staff_reply"
+    )
+]
+published = []
+notifications = []
+namespace.update(json=json, timedelta=timedelta, log=lambda *_: None, commit=lambda *_: None,
+                 publish=lambda *args, **_kwargs: published.append((args[3], args[4])))
+exec(compile(ast.Module(body=staff_nodes, type_ignores=[]), "worker.py", "exec"), namespace)
+envelope = {
+    "spec_version": "async.request.v1", "request_id": reply_id, "client_id": "github:12345",
+    "route": {"handler": "signal-preview-feedback-staff", "operation": "reply"},
+    "options": {"reply_topic": "signal.preview.feedback.staff.responses.v1",
+                "expires_at": (now + timedelta(minutes=2)).isoformat()},
+    "metadata": {"operation_type": "signal.preview.feedback.staff.reply", "operation_version": "1.0.0"},
+    "payload": reply_payload,
+}
+def send_notification(topic, **data):
+    notifications.append((topic, data))
+    return SimpleNamespace(get=lambda **_kwargs: None)
+
+producer = SimpleNamespace(send=send_notification)
+record = SimpleNamespace(topic="signal.preview.feedback.staff.requests.v1", value=json.dumps(envelope))
+assert namespace["handle_staff_reply"](None, producer, record)
+assert published == [("github:12345", "succeeded")]
+assert notifications[0][0] == "signal.preview.feedback.reply-notifications.v1"
+assert json.loads(notifications[0][1]["value"])["recipient_user_id"] == "google:feedback-owner"
+record.value = json.dumps({**envelope, "client_id": "local:internal:staff"})
+assert namespace["handle_staff_reply"](None, producer, record)
+assert len(published) == len(notifications) == 1
