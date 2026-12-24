@@ -26,7 +26,9 @@ data:
           WHEN 'preview' = ANY(scope.names) AND NOT 'production' = ANY(scope.names) THEN 'preview'
           WHEN 'production' = ANY(scope.names) AND NOT 'preview' = ANY(scope.names) THEN 'production'
           ELSE 'unclassified'
-        END AS release_channel
+        END AS release_channel,
+        COALESCE(t.category_id = 3 AND p.raw ~ '<!-- suncoast-signal-staff-reply:[a-f0-9-]{36} -->$', false)
+          AS signal_staff_reply
       FROM suncoast_community_post_outbox o
       LEFT JOIN topics t ON t.id = o.topic_id
       LEFT JOIN posts p ON p.id = o.post_id
@@ -46,7 +48,7 @@ data:
         row = connection.execute(SELECT_PENDING).fetchone()
         if row is None:
           return False
-        post_id, topic_id, post_number, release_channel = row
+        post_id, topic_id, post_number, release_channel, signal_staff_reply = row
         event = {
           "schema_version": 1,
           "post_id": str(post_id),
@@ -54,11 +56,12 @@ data:
           "post_number": str(post_number),
           "release_channel": release_channel,
         }
-        producer.send(
-          TOPIC,
-          key=str(topic_id).encode("ascii"),
-          value=json.dumps(event, separators=(",", ":")).encode("utf-8"),
-        ).get(timeout=20)
+        if not signal_staff_reply:
+          producer.send(
+            TOPIC,
+            key=str(topic_id).encode("ascii"),
+            value=json.dumps(event, separators=(",", ":")).encode("utf-8"),
+          ).get(timeout=20)
         connection.execute(
           "UPDATE suncoast_community_post_outbox SET published_at = now() WHERE post_id = %s",
           (post_id,),

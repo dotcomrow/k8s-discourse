@@ -15,7 +15,7 @@ data:
     import socket
     import time
     import traceback
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     from urllib.parse import quote, urlsplit
 
     import redis
@@ -29,6 +29,10 @@ data:
     HANDLER = "discourse"
     STAFF_CATEGORY_ID = 3
     FEEDBACK_TOPICS = {f"signal.{channel}.feedback.requests.v1": channel for channel in ("preview", "production")}
+    FEEDBACK_STAFF_TOPICS = {f"signal.{channel}.feedback.staff.requests.v1": channel
+                             for channel in ("preview", "production")}
+    FEEDBACK_TOPIC_ID = re.compile(r"[1-9][0-9]{0,11}")
+    FEEDBACK_OWNER = re.compile(r"google:[A-Za-z0-9_-]{1,128}")
     FEEDBACK_KINDS = {
       "feedback": "Feedback", "feature-request": "Feature request", "bug-report": "Bug report",
       "complaint": "Complaint", "other": "Other",
@@ -222,6 +226,107 @@ data:
         raise RuntimeError("Discourse feedback category or tags did not match")
       return {"reference": str(topic_id)}
 
+    def find_staff_reply(topic, marker):
+      stream = topic.get("post_stream", {}).get("stream")
+      if not isinstance(stream, list) or not stream or any(type(post_id) is not int for post_id in stream):
+        raise RuntimeError("Discourse returned an invalid feedback post stream")
+      for offset in range(len(stream), 1, -20):
+        ids = stream[max(1, offset - 20):offset]
+        posts = discourse_request("GET", f"/t/{topic['id']}/posts.json",
+                                  params={"post_ids[]": ids}).get("post_stream", {}).get("posts", [])
+        for post in posts:
+          if post.get("username") != API_USERNAME or post.get("topic_id") != topic["id"]:
+            continue
+          raw = post.get("raw")
+          if raw is None:
+            raw = discourse_request("GET", f"/posts/{post['id']}.json").get("raw", "")
+          if raw.endswith(marker):
+            return post["id"]
+      return None
+
+    def create_staff_reply(channel, request_id, payload, expires_at):
+      if not isinstance(payload, dict) or set(payload) != {"topicId", "message", "recipient_user_id"}:
+        raise ValueError("Invalid feedback reply")
+      topic_id, body, recipient = (payload[key] for key in ("topicId", "message", "recipient_user_id"))
+      if (not all(isinstance(value, str) for value in (topic_id, body, recipient))
+          or not FEEDBACK_TOPIC_ID.fullmatch(topic_id) or not FEEDBACK_OWNER.fullmatch(recipient)
+          or not 1 <= len(body.strip()) <= 240):
+        raise ValueError("Invalid feedback reply")
+
+      category = discourse_request("GET", f"/c/{STAFF_CATEGORY_ID}/show.json")["category"]
+      groups = {group.get("group_name") for group in category.get("group_permissions", [])}
+      if category.get("slug") != "staff" or category.get("read_restricted") is not True or groups != {"staff"}:
+        raise RuntimeError("Discourse Staff category could not be verified")
+
+      topic = discourse_request("GET", f"/t/{topic_id}.json", allow_not_found=True)
+      if (not topic or topic.get("id") != int(topic_id) or topic.get("category_id") != STAFF_CATEGORY_ID):
+        raise ValueError("Signal feedback topic is unavailable")
+      tags = {tag if isinstance(tag, str) else tag.get("name") for tag in topic.get("tags", [])}
+      if "signal" not in tags or tags.intersection({"preview", "production"}) != {channel}:
+        raise ValueError("Signal feedback topic is unavailable")
+      marker = f"<!-- suncoast-signal-staff-reply:{request_id} -->"
+      post_id = find_staff_reply(topic, marker)
+      if post_id is None:
+        if expires_at <= datetime.now(timezone.utc):
+          raise TimeoutError("Feedback reply expired")
+        # The marker lives in the private thread and lets Kafka redelivery recover
+        # the original post if the worker restarted after the write.
+        result = discourse_request("POST", "/posts.json", payload={
+          "topic_id": int(topic_id), "raw": f"Reply from the Signal team:\n\n{body.strip()}\n\n{marker}",
+        })
+        post_id = result.get("id")
+        if result.get("topic_id") != int(topic_id) or type(post_id) is not int or post_id <= 0:
+          raise RuntimeError("Discourse returned an invalid reply reference")
+      return {
+        "schema_version": 1, "release_channel": channel, "request_id": request_id,
+        "topic_id": topic_id, "post_id": str(post_id), "recipient_user_id": recipient, "message": body.strip(),
+      }
+
+    def handle_staff_reply(consumer, producer, record):
+      channel = FEEDBACK_STAFF_TOPICS[record.topic]
+      reply_topic = f"signal.{channel}.feedback.staff.responses.v1"
+      try:
+        envelope = json.loads(record.value)
+        request_id, client_id = envelope["request_id"], envelope["client_id"]
+        options, metadata = envelope["options"], envelope["metadata"]
+        if (envelope["spec_version"] != "async.request.v1"
+            or not UUID_V4.fullmatch(request_id) or not FEEDBACK_OWNER.fullmatch(client_id)
+            or envelope["route"] != {"handler": f"signal-{channel}-feedback-staff", "operation": "reply"}
+            or options["reply_topic"] != reply_topic
+            or metadata["operation_type"] != f"signal.{channel}.feedback.staff.reply"
+            or metadata["operation_version"] != "1.0.0"):
+          raise ValueError("Invalid staff reply envelope")
+        expires_at = datetime.fromisoformat(options["expires_at"])
+        if expires_at.tzinfo is None:
+          raise ValueError("Missing reply expiration offset")
+      except (ValueError, AttributeError, TypeError, KeyError):
+        log(f"Skipped invalid Signal feedback reply envelope for {channel}")
+        commit(consumer, record)
+        return True
+      try:
+        event = create_staff_reply(channel, request_id, envelope.get("payload"), expires_at)
+      except (ValueError, TimeoutError):
+        publish(producer, reply_topic, request_id, client_id, "failed", metadata, error_payload={
+          "code": "SIGNAL_FEEDBACK_REPLY_REJECTED", "message": "This Signal feedback reply could not be saved.",
+          "retryable": False,
+        })
+      except (RuntimeError, requests.RequestException):
+        if expires_at + timedelta(minutes=5) > datetime.now(timezone.utc):
+          # Keep the offset pending while the private post cannot be confirmed.
+          log(f"Signal feedback reply could not be confirmed for {channel}; retrying")
+          return False
+        publish(producer, reply_topic, request_id, client_id, "failed", metadata, error_payload={
+          "code": "SIGNAL_FEEDBACK_REPLY_UNCONFIRMED", "message": "Signal could not confirm this feedback reply.",
+          "retryable": False,
+        })
+      else:
+        producer.send(f"signal.{channel}.feedback.reply-notifications.v1", key=request_id.encode(),
+                      value=json.dumps(event, separators=(",", ":"), ensure_ascii=False).encode()).get(timeout=20)
+        publish(producer, reply_topic, request_id, client_id, "succeeded", metadata,
+                response_payload={"reference": event["topic_id"], "postId": event["post_id"]})
+      commit(consumer, record)
+      return True
+
     def handle_feedback(consumer, producer, record):
       channel = FEEDBACK_TOPICS[record.topic]
       try:
@@ -270,6 +375,14 @@ data:
         max_poll_records=1,
         **common,
       )
+      staff_consumer = KafkaConsumer(
+        *FEEDBACK_STAFF_TOPICS,
+        group_id="graphql-operation-discourse-feedback-staff-v1",
+        enable_auto_commit=False,
+        auto_offset_reset="earliest",
+        max_poll_records=1,
+        **common,
+      )
       producer = KafkaProducer(acks="all", retries=10, **common)
       cache = redis.Redis(
         host="redis-primary.redis.svc.cluster.local",
@@ -281,6 +394,7 @@ data:
         decode_responses=True,
       )
       cache.ping()
+      staff_retry_at = {}
       log(f"Discourse async worker started handler={HANDLER} group={CONSUMER_GROUP}")
       try:
         while RUNNING:
@@ -288,6 +402,16 @@ data:
           for records in feedback_consumer.poll(timeout_ms=100, max_records=1).values():
             for record in records:
               handle_feedback(feedback_consumer, producer, record)
+          for partition, retry_at in list(staff_retry_at.items()):
+            if retry_at <= time.monotonic():
+              staff_consumer.resume(partition)
+              del staff_retry_at[partition]
+          for partition, records in staff_consumer.poll(timeout_ms=100, max_records=1).items():
+            for record in records:
+              if not handle_staff_reply(staff_consumer, producer, record):
+                staff_consumer.seek(partition, record.offset)
+                staff_consumer.pause(partition)
+                staff_retry_at[partition] = time.monotonic() + 10
           batches = consumer.poll(timeout_ms=1000, max_records=10)
           for records in batches.values():
             for record in records:
@@ -349,6 +473,7 @@ data:
         producer.flush(timeout=10)
         producer.close(timeout=10)
         consumer.close()
+        staff_consumer.close()
         feedback_consumer.close()
         cache.close()
 
