@@ -28,14 +28,23 @@ data:
           ELSE 'unclassified'
         END AS release_channel,
         COALESCE(t.category_id = 3 AND p.raw ~ '<!-- suncoast-signal-staff-reply:[a-f0-9-]{36} -->$', false)
-          AS signal_staff_reply
+          AS signal_staff_reply,
+        CASE
+          WHEN t.category_id = 3 AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND o.post_number = 1
+            AND p.hidden IS DISTINCT FROM true AND t.external_id LIKE 'signal-feedback-%'
+            AND 'signal' = ANY(scope.names) THEN
+            CASE
+              WHEN 'preview' = ANY(scope.names) AND NOT 'production' = ANY(scope.names) THEN 'preview'
+              WHEN 'production' = ANY(scope.names) AND NOT 'preview' = ANY(scope.names) THEN 'production'
+            END
+        END AS signal_feedback_channel
       FROM suncoast_community_post_outbox o
       LEFT JOIN topics t ON t.id = o.topic_id
       LEFT JOIN posts p ON p.id = o.post_id
       CROSS JOIN LATERAL (
         SELECT COALESCE(array_agg(tags.name), ARRAY[]::varchar[]) AS names
         FROM topic_tags JOIN tags ON tags.id = topic_tags.tag_id
-        WHERE topic_tags.topic_id = o.topic_id AND tags.name IN ('preview', 'production')
+        WHERE topic_tags.topic_id = o.topic_id AND tags.name IN ('preview', 'production', 'signal')
       ) scope
       WHERE o.published_at IS NULL
       ORDER BY o.post_id
@@ -48,7 +57,7 @@ data:
         row = connection.execute(SELECT_PENDING).fetchone()
         if row is None:
           return False
-        post_id, topic_id, post_number, release_channel, signal_staff_reply = row
+        post_id, topic_id, post_number, release_channel, signal_staff_reply, signal_feedback_channel = row
         event = {
           "schema_version": 1,
           "post_id": str(post_id),
@@ -56,6 +65,8 @@ data:
           "post_number": str(post_number),
           "release_channel": release_channel,
         }
+        if signal_feedback_channel:
+          event["signal_feedback_channel"] = signal_feedback_channel
         if not signal_staff_reply:
           producer.send(
             TOPIC,
