@@ -60,3 +60,9 @@ the operator-controlled rollout process to consume the newly published image.
 Run `./scripts/validate.sh`. The validator checks every manifest, duplicate
 Kubernetes identities, embedded shell syntax, the `latest` deployment contract,
 and the expected platform contracts.
+
+## License
+
+Original work in this repository is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party materials and files with separate license notices retain their own terms.
